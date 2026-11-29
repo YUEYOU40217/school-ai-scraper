@@ -13,7 +13,7 @@ MODEL_NAME = "gemini-3.8-flash"
 # 這裡只是把 HTML 轉成 JSONL，用 low 就夠；想要更準可改 "medium" / "high"。
 # 注意：Hydrogen 不支援 "minimal"，填了會回 400。
 GEN_CONFIG = types.GenerateContentConfig(
-    thinking_config=types.ThinkingConfig(thinking_level="low")
+    thinking_config=types.ThinkingConfig(thinking_level="high")
 )
 ai_client = None
 
