@@ -1,24 +1,39 @@
 import os
 import glob
 import json
+import random
 import re
 import uuid
 import time
 from google import genai
 from google.genai import types
+from google.genai import errors as genai_errors
 
+# ── 模型設定 ─────────────────────────────────────────────
+# 由上往下用：前一個「今日額度用完 / 沒額度 / 一直失敗」就自動換下一個。
+# 氫 = gemini-4-hydrogen：吃 "low" / "medium" / "high" / "xhigh"，預設 high（最慢）。
+#   一定要明寫 "low"；填 "minimal" 會回 400。HTML 轉 JSONL 用 low 就夠。
+# flash-lite 當備胎：thinking=None 就是舊版的跑法（幾分鐘跑完）。
 MODEL_CHAIN = [
     {"name": "gemini-4-hydrogen", "thinking": "low"},
     {"name": "gemini-3.1-flash-lite", "thinking": None},
 ]
+MODEL_NAME = MODEL_CHAIN[0]["name"]  # 相容舊程式：別的檔案若有讀 MODEL_NAME 不會壞
 
-# Hydrogen 預設 thinking_level 是 high（慢、思考 token 也計費）。
-# 這裡只是把 HTML 轉成 JSONL，用 low 就夠；想要更準可改 "medium" / "high"。
-# 注意：Hydrogen 不支援 "minimal"，填了會回 400。
-GEN_CONFIG = types.GenerateContentConfig(
-    thinking_config=types.ThinkingConfig(thinking_level="high")
-)
+MIN_INTERVAL = 4.5         # 兩次請求「開始」至少隔幾秒；請求本身花的時間也算進去，不會白等
+MAX_ATTEMPTS = 3           # 同一頁、同一模型遇到 5xx / 每分鐘限流，最多試幾次
+MAX_CONSECUTIVE_FAIL = 3   # 連續幾頁失敗就先停，不要空等一小時
+DEAD_COOLDOWN = 3600       # 模型被判定沒額度後，幾秒內不再碰它（跨學校共用）
+BUSY_COOLDOWN = 300        # 模型連續過載（5xx）放棄後，幾秒內先跳過它
+
 ai_client = None
+_dead_until = {}           # 模型名稱 → 在這個時間點之前都跳過
+_last_call_ts = 0.0
+
+
+class AllModelsDown(Exception):
+    """MODEL_CHAIN 全部沒額度 / 沒權限，再打也是白等。"""
+
 
 DOMAIN_MAP = {
     "正修科技大學": "https://www.csu.edu.tw",
@@ -69,9 +84,121 @@ def get_stable_uuid(link, title):
     seed = clean_url(link)
     if not seed or len(seed) < 5:
         seed = title.strip()
-    
+
     seed = "csu_scraper_" + seed
     return str(uuid.uuid5(uuid.NAMESPACE_URL, seed))
+
+# ── 呼叫 Gemini：看懂 429、該等就等、該換就換 ─────────────────
+
+def _is_dead(name):
+    return _dead_until.get(name, 0) > time.monotonic()
+
+def _mark_dead(name, seconds=DEAD_COOLDOWN):
+    _dead_until[name] = time.monotonic() + seconds
+
+def _pace():
+    """距離上一次請求開始不足 MIN_INTERVAL 才補睡。"""
+    global _last_call_ts
+    wait = MIN_INTERVAL - (time.monotonic() - _last_call_ts)
+    if wait > 0:
+        time.sleep(wait)
+    _last_call_ts = time.monotonic()
+
+def _server_retry_delay(msg):
+    """Google 的 429 會附建議等待秒數（'Please retry in 43.1s' / retryDelay: '43s'）。"""
+    m = re.search(r"retry in ([\d.]+)s", msg) or re.search(r"retryDelay['\"]?\s*:\s*['\"]([\d.]+)s", msg)
+    return float(m.group(1)) if m else None
+
+def _is_hopeless_quota(msg):
+    """PerDay = 今日額度用完（太平洋時間午夜才重置）；limit: 0 = 這個模型在你的方案沒額度。等幾分鐘都沒用。"""
+    return "PerDay" in msg or re.search(r"limit:\s*0\b", msg) is not None
+
+def _brief(msg):
+    """從又臭又長的錯誤訊息挑重點：撞到哪個配額、上限多少、建議等幾秒。"""
+    parts = sorted(set(re.findall(r"quotaId['\"]?\s*:\s*['\"]([\w\-]+)", msg)))
+    m = re.search(r"limit:\s*(\d+)", msg)
+    if m:
+        parts.append(f"limit {m.group(1)}")
+    delay = _server_retry_delay(msg)
+    if delay:
+        parts.append(f"建議等 {delay:.0f}s")
+    return "、".join(parts) if parts else msg[:300]
+
+def _build_config(thinking):
+    if not thinking:
+        return None
+    return types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level=thinking)
+    )
+
+def _call_with_fallback(prompt):
+    """成功回傳文字；這一頁真的不行回傳 None；所有模型都沒額度就丟 AllModelsDown。"""
+    for model in MODEL_CHAIN:
+        name = model["name"]
+        if _is_dead(name):
+            continue
+        config = _build_config(model["thinking"])
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            _pace()
+            started = time.monotonic()
+            try:
+                response = ai_client.models.generate_content(
+                    model=name,
+                    contents=prompt,
+                    config=config
+                )
+                text = clean_ai_response(response.text or "")
+                if not text:
+                    print(f"      [空回應] {name} 沒回傳內容 → 換下一個模型")
+                    break
+                print(f"      [完成] {name}，{time.monotonic() - started:.1f} 秒")
+                return text
+
+            except genai_errors.APIError as e:
+                code = e.code or 0
+                msg = str(e)
+
+                if code == 429 and _is_hopeless_quota(msg):
+                    print(f"      [額度用完] {name}（{_brief(msg)}）→ 先停用它，換下一個模型")
+                    _mark_dead(name)
+                    break
+
+                if code in (403, 404):
+                    print(f"      [不能用 {code}] {name}：{msg[:200]} → 先停用它，換下一個模型")
+                    _mark_dead(name)
+                    break
+
+                if code == 429 or code >= 500:
+                    if attempt == MAX_ATTEMPTS:
+                        print(f"      [放棄] {name} 連續 {attempt} 次 {code}（{_brief(msg)}）→ 換下一個模型")
+                        if code >= 500:
+                            _mark_dead(name, BUSY_COOLDOWN)  # 一直過載就先別讓後面每頁都再撞一輪
+                        break
+                    delay = _server_retry_delay(msg) if code == 429 else None
+                    wait = (delay + 1) if delay else min(60, 5 * 2 ** attempt) + random.uniform(0, 2)
+                    label = "每分鐘限流" if code == 429 else "伺服器忙碌"
+                    print(f"      [{label} {code}] {name}（{_brief(msg)}）→ {wait:.0f} 秒後重試 ({attempt + 1}/{MAX_ATTEMPTS})")
+                    time.sleep(wait)
+                    continue
+
+                # 400 之類：通常是這一頁內容本身的問題，換模型也一樣
+                print(f"      [錯誤 {code}] {name}：{msg[:300]}")
+                return None
+
+            except Exception as e:
+                # 網路斷線、逾時等
+                if attempt == MAX_ATTEMPTS:
+                    print(f"      [放棄] {name} 連線錯誤：{e} → 換下一個模型")
+                    _mark_dead(name, BUSY_COOLDOWN)
+                    break
+                wait = 5 * 2 ** attempt
+                print(f"      [連線錯誤] {name}：{e} → {wait} 秒後重試 ({attempt + 1}/{MAX_ATTEMPTS})")
+                time.sleep(wait)
+
+    if all(_is_dead(m["name"]) for m in MODEL_CHAIN):
+        raise AllModelsDown("所有模型目前都不能用（額度用完或持續過載；每日額度在太平洋時間午夜重置）")
+    return None
 
 def process_single_html_with_retry(site_name, file_path):
     with open(file_path, "r", encoding="utf-8") as f:
@@ -111,28 +238,7 @@ def process_single_html_with_retry(site_name, file_path):
     if not ai_client:
         return None
 
-    retries = 5
-    delay = 4.5
-    
-    for attempt in range(retries):
-        try:
-            time.sleep(delay)
-            response = ai_client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
-                config=GEN_CONFIG
-            )
-            return clean_ai_response(response.text)
-        except Exception as e:
-            error_msg = str(e)
-            if "429" in error_msg or "ResourceExhausted" in error_msg or "503" in error_msg or "500" in error_msg:
-                wait_time = 15 * (attempt + 1)
-                print(f"      [伺服器忙碌/限流] 暫停 {wait_time} 秒後進行第 {attempt + 1} 次重試...")
-                time.sleep(wait_time)
-            else:
-                print(f"      [錯誤] 呼叫 Gemini 發生未知失敗: {e}")
-                return None
-    return None
+    return _call_with_fallback(prompt)
 
 def merge_and_save_jsonl(site_name, ai_jsonl_chunks, output_file_path):
     existing_items = {}
@@ -161,10 +267,10 @@ def merge_and_save_jsonl(site_name, ai_jsonl_chunks, output_file_path):
                     metadata["source_link"] = data.get("source_link", "")
                 elif "link" in data:
                     new_title = data.get("title", "").strip()
-                    
+
                     raw_link = data.get("link", "").strip()
                     new_link = sanitize_link(raw_link, site_name)
-                    
+
                     new_clean_link = clean_url(new_link)
 
                     matched_uuid = None
@@ -183,43 +289,48 @@ def merge_and_save_jsonl(site_name, ai_jsonl_chunks, output_file_path):
                     if matched_uuid:
                         data["uuid"] = matched_uuid
                         old_item = existing_items[matched_uuid]
-                        
+
                         # 保留舊有正確日期
                         if old_item.get("date") and old_item["date"] not in ["1970-01-01", "Nope"]:
                             data["date"] = old_item["date"]
-                            
+
                         if old_item.get("keywords"):
                             data["keywords"] = old_item["keywords"]
-                            
+
                         data["link"] = new_link
                         data["title"] = new_title
-                        
+
                         existing_items[matched_uuid] = data
                     else:
                         data["uuid"] = get_stable_uuid(new_link, new_title)
-                        
+
                         # 處理防呆，如果 AI 回傳沒帶 date 欄位，預設給 Nope
                         if "date" not in data or not data["date"]:
                             data["date"] = "Nope"
-                            
+
                         data["link"] = new_link
                         existing_items[data["uuid"]] = data
-                        
+
             except json.JSONDecodeError as e:
                 print(f"      [警告] 發現 AI 產生了格式錯誤的 JSON，已跳過該筆: {line[:50]}...")
 
     unique_items = {item["uuid"]: item for item in existing_items.values()}
     sorted_items = list(unique_items.values())
-    
-    # 排序時讓 Nope 沉到底部
-    sorted_items.sort(key=lambda x: "0000-00-00" if x.get("date") in ["Nope", "1970-01-01", ""] else x.get("date", "0000-00-00"), reverse=True)
+
+    # 排序時讓 Nope 沉到底部（date 是 null 或非字串也不會讓整批排序當掉）
+    def _sort_key(item):
+        d = item.get("date")
+        if not isinstance(d, str) or d in ("", "Nope", "1970-01-01"):
+            return "0000-00-00"
+        return d
+    sorted_items.sort(key=_sort_key, reverse=True)
 
     metadata["total_count"] = len(sorted_items)
     with open(output_file_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(metadata, ensure_ascii=False) + "\n")
         for item in sorted_items:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
-            
+
     print(f"   [成功] {site_name} 整合完畢！總計 {len(sorted_items)} 筆公告。")
 
 def run_parser(site_name, site_html_dir, base_jsonl_dir, config_year=None):
@@ -230,13 +341,25 @@ def run_parser(site_name, site_html_dir, base_jsonl_dir, config_year=None):
 
     os.makedirs(base_jsonl_dir, exist_ok=True)
     ai_jsonl_chunks = []
-    
+    consecutive_fail = 0
+
     total_files = len(html_files)
     for index, file_path in enumerate(html_files, start=1):
         print(f"      -> [AI 解析中] 正在處理第 {index}/{total_files} 頁網頁原始碼...")
-        result = process_single_html_with_retry(site_name, file_path)
+        try:
+            result = process_single_html_with_retry(site_name, file_path)
+        except AllModelsDown as e:
+            print(f"   [中止] {e}。剩下 {total_files - index + 1} 頁這次跳過，已解析的照常存檔。")
+            break
+
         if result:
             ai_jsonl_chunks.append(result)
+            consecutive_fail = 0
+        else:
+            consecutive_fail += 1
+            if consecutive_fail >= MAX_CONSECUTIVE_FAIL:
+                print(f"   [中止] 連續 {consecutive_fail} 頁失敗，剩下 {total_files - index} 頁這次跳過，已解析的照常存檔。")
+                break
 
     output_file_path = os.path.join(base_jsonl_dir, f"{site_name}.jsonl")
     merge_and_save_jsonl(site_name, ai_jsonl_chunks, output_file_path)
